@@ -1,0 +1,235 @@
+#include <pch/pch.hpp>
+#include <utilities/memory/memory.hpp>
+#include <core/systems/systems.hpp>
+#include <core/features/features.hpp>
+#include <core/settings.hpp>
+#include "../movement.hpp"
+#include <protection/game_addresses.hpp>
+
+namespace features::movement {
+
+    namespace {
+
+        [[nodiscard]] std::optional<float> predict_landing_fraction(
+            std::uintptr_t local_pawn,
+            std::uintptr_t movement_services,
+            const systems::prediction::state& prestate,
+            bool holding_duck)
+        {
+            // If moving upward we cannot land this tick.
+            if (prestate.networked_velocity.z > 0.0f)
+            {
+                return std::nullopt;
+            }
+
+            const auto duck_amount = memory::read<float>(
+                movement_services + SCHEMA("CCSPlayer_MovementServices", "m_flDuckAmount"_hash)
+            );
+
+            const auto mins = memory::read<math::vector3>(
+                local_pawn + SCHEMA("C_BaseModelEntity", "m_Collision"_hash) +
+                SCHEMA("CCollisionProperty", "m_vecMins"_hash)
+            );
+
+            auto maxs = memory::read<math::vector3>(
+                local_pawn + SCHEMA("C_BaseModelEntity", "m_Collision"_hash) +
+                SCHEMA("CCollisionProperty", "m_vecMaxs"_hash)
+            );
+
+            auto trace_origin = prestate.networked_origin;
+
+            const auto ducking = holding_duck || duck_amount > 0.0f;
+
+            if (ducking)
+            {
+                constexpr auto standing_height{ 72.0f };
+                const auto duck_hull_diff = standing_height - maxs.z;
+
+                trace_origin.z -= duck_hull_diff * 0.5f;
+                maxs.z          = standing_height;
+            }
+
+            auto trace_mask{ 0ull };
+
+            {
+                const auto pawn_ptr = memory::read<std::uintptr_t>(movement_services + 56);
+
+                trace_mask = memory::read<std::uintptr_t>(pawn_ptr + 0xd48);
+
+                if (!pawn_ptr || (memory::read<std::uint32_t>(pawn_ptr + 0x3f8) & 0x10))
+                {
+                    trace_mask |= 0x20;
+                }
+            }
+
+            const auto filter = systems::g_tracing.make_player_movement_filter(local_pawn, trace_mask, 11);
+
+            const auto sv_gravity          = CONVAR("sv_gravity")->get<float>();
+            const auto sv_standable_normal = CONVAR("sv_standable_normal")->get<float>();
+            const auto gravity_scale       = memory::read<float>(local_pawn + SCHEMA("C_BaseEntity", "m_flGravityScale"_hash));
+
+            auto velocity = prestate.networked_velocity;
+
+            // Half-step: apply half gravity before the position integration (mirrors engine).
+            velocity.z -= (gravity_scale * sv_gravity * cstypes::tick_interval) * 0.5f;
+
+            const math::vector3 trace_start = trace_origin;
+
+            math::vector3 trace_end{};
+            trace_end.x  = trace_origin.x + velocity.x * cstypes::tick_interval;
+            trace_end.y  = trace_origin.y + velocity.y * cstypes::tick_interval;
+            trace_end.z  = trace_origin.z + velocity.z * cstypes::tick_interval;
+            trace_end.z -= 2.0f; // small margin so we catch ground flush landings
+
+            const auto result = systems::g_tracing.trace_player_bbox(
+                trace_start,
+                trace_end,
+                { mins, maxs },
+                filter,
+                movement_services
+            );
+
+            // Already inside ground or flush — land at the very first sub-slot.
+            if (result.all_solid || result.fraction <= 0.0f)
+            {
+                return 1.0f / 64.0f;
+            }
+
+            if (result.fraction >= 1.0f || result.normal.z < sv_standable_normal)
+            {
+                return std::nullopt;
+            }
+
+            // Snap to nearest 1/64 sub-slot (matches engine quantization).
+            const auto quantized = static_cast<float>(std::round(result.fraction * 64.0f)) / 64.0f;
+
+            return std::clamp(quantized, 1.0f / 64.0f, 63.0f / 64.0f);
+        }
+
+        // Schedule a jump release + press pair into the subtick stream.
+        // release_when < press_when: release old jump first, then press.
+        // release_when >= press_when: skip release (already released).
+        void schedule_jump(proto::base_usercmd_pb* base, float release_when, float press_when)
+        {
+            const auto subtick_moves = base->mutable_subtick_moves();
+
+            if (release_when < press_when)
+            {
+                if (const auto jump_up = systems::g_input.acquire_subtick_step(subtick_moves))
+                {
+                    jump_up->set_button(cstypes::command_buttons::in_jump);
+                    jump_up->set_pressed(false);
+                    jump_up->set_when(release_when);
+                    jump_up->set_analog_forward_delta(0.0f);
+                    jump_up->set_analog_left_delta(0.0f);
+                }
+            }
+
+            if (const auto jump_down = systems::g_input.acquire_subtick_step(subtick_moves))
+            {
+                jump_down->set_button(cstypes::command_buttons::in_jump);
+                jump_down->set_pressed(true);
+                jump_down->set_when(press_when);
+                jump_down->set_analog_forward_delta(0.0f);
+                jump_down->set_analog_left_delta(0.0f);
+            }
+        }
+
+        // Player is on the ground and holding jump — force a fresh jump
+        // at the very first sub-slot so we don't waste even one subtick on the ground.
+        void apply_ground_jump(proto::base_usercmd_pb* base)
+        {
+            schedule_jump(base, 0.0f, 1.0f / 64.0f);
+        }
+
+        // Player will land mid-tick at `when`. Release the held jump just before
+        // landing so the engine sees a fresh press exactly on touch-down.
+        void apply_landing_jump(proto::base_usercmd_pb* base, float when)
+        {
+            // Release one slot before landing, minimum epsilon away so the engine
+            // distinguishes release from press.
+            constexpr auto one_slot = 1.0f / 64.0f;
+            const auto release_when = std::max(0.0f, when - one_slot);
+
+            schedule_jump(base, release_when, when);
+        }
+
+    } // namespace
+
+    void bhop::on_create_move(systems::input::usercmd* cmd) const
+    {
+        if (!settings::g_movement.bhop.value)
+        {
+            return;
+        }
+
+        if (CONVAR("sv_autobunnyhopping")->get<bool>())
+        {
+            return;
+        }
+
+        if (!(cmd->buttons.value & cstypes::command_buttons::in_jump))
+        {
+            return;
+        }
+
+        if (features::movement::g_jumpbug.active_this_tick())
+        {
+            return;
+        }
+
+        const auto local = systems::g_local.get();
+        if (!local.pawn)
+        {
+            return;
+        }
+
+        const auto move_type = memory::read<std::uint8_t>(
+            local.pawn + SCHEMA("C_BaseEntity", "m_nActualMoveType"_hash));
+
+        if (move_type == cstypes::move_type::ladder || move_type == cstypes::move_type::noclip)
+        {
+            return;
+        }
+
+        const auto base = cmd->csgo_user_cmd.mutable_base();
+        if (!base)
+        {
+            return;
+        }
+
+        const auto& prestate    = systems::g_prediction.pre();
+        const bool  on_ground   = ( prestate.flags & cstypes::entity_flags::on_ground ) != 0;
+        const bool  holding_duck = (cmd->buttons.value & cstypes::command_buttons::in_duck) != 0;
+
+        if (on_ground)
+        {
+            // Already on ground and jump is held — fire a new jump immediately.
+            // Without this the engine keeps the old press and won't re-jump.
+            cmd->buttons.value &= ~cstypes::command_buttons::in_jump;
+            apply_ground_jump(base);
+            return;
+        }
+
+        // In-air: predict if we land this tick and time the jump accordingly.
+        const auto movement_services = memory::read<std::uintptr_t>(
+            local.pawn + SCHEMA("C_BasePlayerPawn", "m_pMovementServices"_hash));
+
+        if (!movement_services)
+        {
+            return;
+        }
+
+        const auto landing = predict_landing_fraction(local.pawn, movement_services, prestate, holding_duck);
+        if (!landing)
+        {
+            return;
+        }
+
+        // Clear the button so airstrafe doesn't see a held jump and behave oddly,
+        // but inject the precise subtick release+press pair.
+        cmd->buttons.value &= ~cstypes::command_buttons::in_jump;
+        apply_landing_jump(base, *landing);
+    }
+
+} // namespace features::movement
